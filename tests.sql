@@ -514,3 +514,48 @@ SELECT audit.backup_audit_logs(30) AS moved_records_count;
 SELECT id, changed_at, table_name, operation FROM audit.row_change_log ORDER BY id;
 SELECT id, changed_at, archived_at, archived_by, table_name, operation FROM audit.row_change_log_archive ORDER BY id;
 RESET ROLE;
+
+
+
+
+
+
+
+
+-- РГР
+
+-- Подготовка двух тестовых записей в сегменте 1
+INSERT INTO app.citizens (first_name, last_name, birth_date, snils, segment_id)
+VALUES
+    ('Тест1', 'Удаляемый', '1995-01-01', '900-000-001 01', 1),
+    ('Тест2', 'Просроченный', '1995-01-02', '900-000-001 02', 1);
+
+-- 1. Попытка DELETE без временной привилегии -> ОШИБКА
+DELETE FROM app.citizens WHERE snils = '900-000-001 01';
+
+-- 2. Запрос недопустимой для app_writer операции и превышение TTL -> ОТКАЗ (NULL + WARNING)
+SELECT app.request_temp_privilege('PURGE_IMPORT_BUFFER', 5);
+SELECT app.request_temp_privilege('DELETE_CITIZEN', 99);
+
+-- 3. Запрос временной привилегии на 1 минуту -> УСПЕХ
+SELECT app.request_temp_privilege('DELETE_CITIZEN', 1) AS privilege_expires_at;
+SELECT current_setting('app.temp_privilege_until', true) AS guc_until,
+       current_setting('app.temp_privilege_op', true) AS guc_op;
+
+-- 4. Выполнение чувствительной операции DELETE в пределах TTL -> DELETE 1
+DELETE FROM app.citizens WHERE snils = '900-000-001 01';
+
+-- 5. Ожидание истечения срока (61 сек.) и повторная попытка -> ОШИБКА
+SELECT pg_sleep(61);
+DELETE FROM app.citizens WHERE snils = '900-000-001 02';
+
+-- 6. Попытка подмены GUC вручную -> ОШИБКА (защита сверкой с audit.temp_access_log)
+SET app.temp_privilege_until = '2099-12-31 23:59:59+00';
+SET app.temp_privilege_op = 'DELETE_CITIZEN';
+DELETE FROM app.citizens WHERE snils = '900-000-001 02';
+
+-- 7. Проверка журнала аудита под ролью auditor (\c citizen_id_secure u_auditor)
+SET ROLE auditor;
+SELECT id, request_time, caller_role, operation, duration_min, expires_at, granted, denial_reason
+FROM audit.temp_access_log
+ORDER BY id;
