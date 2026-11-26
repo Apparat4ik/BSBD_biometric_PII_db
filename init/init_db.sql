@@ -67,6 +67,34 @@ CREATE TABLE ref.digital_services (
     required_trust_level INT REFERENCES ref.trust_levels(id) ON DELETE RESTRICT
 );
 
+-- Справочник сегментов (контуров критичности и конфиденциальности данных)
+CREATE TABLE IF NOT EXISTS ref.segments (
+    id SERIAL PRIMARY KEY,
+    segment_code VARCHAR(50) UNIQUE NOT NULL,
+    segment_name VARCHAR(150) NOT NULL,
+    confidentiality_level VARCHAR(50) NOT NULL,
+    description TEXT
+);
+
+-- Справочник привязки ролей БД к допустимым сегментам
+CREATE TABLE IF NOT EXISTS ref.role_segments (
+    role_name VARCHAR(100) NOT NULL,
+    segment_id INT NOT NULL REFERENCES ref.segments(id) ON DELETE CASCADE,
+    is_default BOOLEAN NOT NULL DEFAULT false,
+    PRIMARY KEY (role_name, segment_id)
+);
+
+-- Справочник разрешённых временных операций для ролей
+CREATE TABLE IF NOT EXISTS ref.temp_privilege_rules (
+    role_name VARCHAR(100) NOT NULL,
+    operation_name VARCHAR(100) NOT NULL,
+    max_duration_min INT NOT NULL CHECK (max_duration_min > 0 AND max_duration_min <= 120),
+    description TEXT,
+    PRIMARY KEY (role_name, operation_name)
+);
+
+
+
 
 -- Схема app
 CREATE TABLE app.citizens (
@@ -139,6 +167,43 @@ CREATE TABLE audit.function_calls (
     error_message TEXT
 );
 
+-- Таблица регистрации dml операций в критичных таблицах
+CREATE TABLE IF NOT EXISTS audit.row_change_log (
+    id SERIAL PRIMARY KEY,
+    changed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    db_user VARCHAR(100) NOT NULL,
+    session_user_name VARCHAR(100) NOT NULL,
+    actor_id TEXT,
+    segment_id INT,
+    schema_name VARCHAR(50) NOT NULL,
+    table_name VARCHAR(100) NOT NULL,
+    operation VARCHAR(10) NOT NULL,
+    record_id UUID,
+    old_data JSONB,
+    new_data JSONB
+);
+
+-- Создание резервной таблицы
+CREATE TABLE IF NOT EXISTS audit.row_change_log_archive (
+    LIKE audit.row_change_log INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES,
+    archived_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    archived_by VARCHAR(100) NOT NULL DEFAULT current_user
+);
+
+-- Журнал запросов временных привилегий
+CREATE TABLE IF NOT EXISTS audit.temp_access_log (
+    id SERIAL PRIMARY KEY,
+    request_time TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+    caller_role VARCHAR(100) NOT NULL,
+    actor_id TEXT,
+    segment_id INT,
+    operation VARCHAR(100) NOT NULL,
+    duration_min INT,
+    expires_at TIMESTAMP WITH TIME ZONE,
+    granted BOOLEAN NOT NULL DEFAULT true,
+    denial_reason TEXT
+);
+
 
 -- Схема stg
 CREATE TABLE stg.import_buffer (
@@ -160,13 +225,15 @@ COMMENT ON TABLE app.biometrics IS 'Таблица биометрических 
 COMMENT ON TABLE app.service_access_grants IS 'Таблица, связывающая цифровые профили с государственными сервисами';
 COMMENT ON TABLE audit.login_log IS 'Журнал авторизации';
 COMMENT ON TABLE stg.import_buffer IS 'Буфер загрузки данных';
-
-
-
-
+COMMENT ON TABLE ref.segments IS 'Справочник сегментов (контуров критичности и конфиденциальности данных граждан)';
+COMMENT ON TABLE ref.role_segments IS 'Сопоставление ролей СУБД и разрешенных сегментов данных';
+COMMENT ON TABLE audit.row_change_log IS 'Журнал истории изменений (UPDATE/DELETE) критичных таблиц с маскированием чувствительных полей';
+COMMENT ON TABLE audit.row_change_log_archive IS 'Архивная таблица исторических записей журнала изменений audit.row_change_log';
+COMMENT ON TABLE audit.temp_access_log IS 'Журнал запросов и выдачи временных привилегий';
+COMMENT ON TABLE ref.temp_privilege_rules IS 'Матрица допустимых чувствительных операций для механизма временных привилегий';
 -- Генерация тестовых данных
 
--- 1. Заполняем справочники
+-- 1. Заполнение справочников
 INSERT INTO ref.trust_levels (level_code, description) VALUES
 ('BASIC', 'Базовый уровень (только телефон или почта)'),
 ('STANDARD', 'Стандартный уровень (подтвержден СНИЛС и Паспорт)'),
@@ -191,7 +258,7 @@ INSERT INTO ref.digital_services (service_name, required_trust_level) VALUES
 ('Регистрация ИП', (SELECT id FROM ref.trust_levels WHERE level_code = 'VERIFIED')),
 ('Оформление ипотеки онлайн', (SELECT id FROM ref.trust_levels WHERE level_code = 'BIOMETRIC'));
 
--- 2. Заполняем граждан (10 строк)
+-- 2. Заполнение таблицы граждан
 INSERT INTO app.citizens (first_name, last_name, birth_date, snils) VALUES
 ('Иван', 'Иванов', '1990-05-15', '111-222-333 44'),
 ('Мария', 'Смирнова', '1985-08-20', '111-222-333 45'),
@@ -246,6 +313,44 @@ SELECT
 FROM app.digital_profiles dp
 CROSS JOIN ref.digital_services ds
 WHERE random() > 0.7;
+
+
+-- Заполнение справочника сегментов
+INSERT INTO ref.segments (id, segment_code, segment_name, confidentiality_level, description) VALUES
+(1, 'SEG_PUBLIC',  'Общегражданский контур', 'PUBLIC',       'Базовый уровень критичности: стандартные цифровые профили граждан'),
+(2, 'SEG_GOV',     'Ведомственный контур',   'CONFIDENTIAL', 'Повышенный уровень конфиденциальности: профили госслужащих и персонала КИИ'),
+(3, 'SEG_SPECIAL', 'Специальный биометрический контур',    'SECRET',       'Высокий уровень критичности: спецсубъекты и защищенные биометрические шаблоны')
+ON CONFLICT (id) DO NOTHING;
+
+-- Заполнение привязки ролей к сегментам:
+-- u_reader / app_reader: по умолчанию сегмент 1
+-- u_writer / app_writer: по умолчанию сегмент 1, разрешено переключение на сегмент 2 (сегмент 3 запрещен)
+-- u_dml_admin / dml_admin: по умолчанию сегмент 2, разрешено переключение на сегмент 3
+-- u_auditor / auditor и u_owner / app_owner: доступ ко всем сегментам (1, 2, 3)
+INSERT INTO ref.role_segments (role_name, segment_id, is_default) VALUES
+('u_reader',    1, true),
+('app_reader',  1, true),
+('u_writer',    1, true),
+('u_writer',    2, false),
+('app_writer',  1, true),
+('app_writer',  2, false),
+('u_dml_admin', 2, true),
+('u_dml_admin', 3, false),
+('dml_admin',   2, true),
+('dml_admin',   3, false),
+('u_auditor',   1, true),
+('u_auditor',   2, false),
+('u_auditor',   3, false),
+('auditor',     1, true),
+('auditor',     2, false),
+('auditor',     3, false),
+('u_owner',     1, true),
+('u_owner',     2, false),
+('u_owner',     3, false),
+('app_owner',   1, true),
+('app_owner',   2, false),
+('app_owner',   3, false)
+ON CONFLICT (role_name, segment_id) DO NOTHING;
 
 
 
@@ -575,66 +680,6 @@ GRANT EXECUTE ON FUNCTION app.verify_identity_document(VARCHAR) TO app_writer;
 GRANT EXECUTE ON FUNCTION app.register_biometrics(UUID, INT, TEXT, BYTEA) TO app_writer;
 
 
-
-
-
--- Справочник сегментов (контуров критичности и конфиденциальности данных)
-CREATE TABLE IF NOT EXISTS ref.segments (
-    id SERIAL PRIMARY KEY,
-    segment_code VARCHAR(50) UNIQUE NOT NULL,
-    segment_name VARCHAR(150) NOT NULL,
-    confidentiality_level VARCHAR(50) NOT NULL,
-    description TEXT
-);
-
-COMMENT ON TABLE ref.segments IS 'Справочник сегментов (контуров критичности и конфиденциальности данных граждан)';
-
--- Справочник привязки ролей БД к допустимым сегментам
-CREATE TABLE IF NOT EXISTS ref.role_segments (
-    role_name VARCHAR(100) NOT NULL,
-    segment_id INT NOT NULL REFERENCES ref.segments(id) ON DELETE CASCADE,
-    is_default BOOLEAN NOT NULL DEFAULT false,
-    PRIMARY KEY (role_name, segment_id)
-);
-
-COMMENT ON TABLE ref.role_segments IS 'Сопоставление ролей СУБД и разрешенных сегментов данных';
-
--- Заполнение справочника сегментов
-INSERT INTO ref.segments (id, segment_code, segment_name, confidentiality_level, description) VALUES
-(1, 'SEG_PUBLIC',  'Общегражданский контур', 'PUBLIC',       'Базовый уровень критичности: стандартные цифровые профили граждан'),
-(2, 'SEG_GOV',     'Ведомственный контур',   'CONFIDENTIAL', 'Повышенный уровень конфиденциальности: профили госслужащих и персонала КИИ'),
-(3, 'SEG_SPECIAL', 'Специальный биометрический контур',    'SECRET',       'Высокий уровень критичности: спецсубъекты и защищенные биометрические шаблоны')
-ON CONFLICT (id) DO NOTHING;
-
--- Заполнение привязки ролей к сегментам:
--- u_reader / app_reader: по умолчанию сегмент 1
--- u_writer / app_writer: по умолчанию сегмент 1, разрешено переключение на сегмент 2 (сегмент 3 запрещен)
--- u_dml_admin / dml_admin: по умолчанию сегмент 2, разрешено переключение на сегмент 3
--- u_auditor / auditor и u_owner / app_owner: доступ ко всем сегментам (1, 2, 3)
-INSERT INTO ref.role_segments (role_name, segment_id, is_default) VALUES
-('u_reader',    1, true),
-('app_reader',  1, true),
-('u_writer',    1, true),
-('u_writer',    2, false),
-('app_writer',  1, true),
-('app_writer',  2, false),
-('u_dml_admin', 2, true),
-('u_dml_admin', 3, false),
-('dml_admin',   2, true),
-('dml_admin',   3, false),
-('u_auditor',   1, true),
-('u_auditor',   2, false),
-('u_auditor',   3, false),
-('auditor',     1, true),
-('auditor',     2, false),
-('auditor',     3, false),
-('u_owner',     1, true),
-('u_owner',     2, false),
-('u_owner',     3, false),
-('app_owner',   1, true),
-('app_owner',   2, false),
-('app_owner',   3, false)
-ON CONFLICT (role_name, segment_id) DO NOTHING;
 
 
 -- Предоставление прав на новые справочники и чтение таблиц схемы app для роли auditor
@@ -1121,24 +1166,7 @@ COMMENT ON VIEW app.v_segment_security_stats IS
 GRANT SELECT ON app.v_segment_security_stats TO app_reader, app_writer, dml_admin, auditor;
 
 
--- Таблица регистрации dml операций в критичных таблицах
-CREATE TABLE IF NOT EXISTS audit.row_change_log (
-    id BIGSERIAL PRIMARY KEY,
-    changed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
-    db_user VARCHAR(100) NOT NULL,
-    session_user_name VARCHAR(100) NOT NULL,
-    actor_id TEXT,
-    segment_id INT,
-    schema_name VARCHAR(50) NOT NULL,
-    table_name VARCHAR(100) NOT NULL,
-    operation VARCHAR(10) NOT NULL CHECK (operation IN ('UPDATE', 'DELETE')),
-    record_id UUID,
-    old_data JSONB,
-    new_data JSONB
-);
 
-COMMENT ON TABLE audit.row_change_log IS
-    'Журнал истории изменений (UPDATE/DELETE) критичных таблиц с маскированием чувствительных полей';
 
 -- Вспомогательная функция маскирования и хэширования чувствительных атрибутов строки
 CREATE OR REPLACE FUNCTION audit.fn_mask_sensitive_jsonb(p_table_name TEXT, p_row JSONB)
@@ -1293,15 +1321,7 @@ CREATE INDEX IF NOT EXISTS idx_documents_rls_segment_verified_expiry
 
 -- Автоматичнское резервное копирование
 
--- Создание резервной таблицы
-CREATE TABLE IF NOT EXISTS audit.row_change_log_archive (
-    LIKE audit.row_change_log INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES,
-    archived_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
-    archived_by VARCHAR(100) NOT NULL DEFAULT current_user
-);
 
-COMMENT ON TABLE audit.row_change_log_archive IS
-    'Архивная таблица исторических записей журнала изменений audit.row_change_log';
 
 CREATE OR REPLACE FUNCTION audit.backup_audit_logs(days_interval INT)
 RETURNS INT
@@ -1356,3 +1376,249 @@ REVOKE INSERT, UPDATE, DELETE ON audit.row_change_log, audit.row_change_log_arch
 
 REVOKE ALL ON FUNCTION audit.backup_audit_logs(INT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION audit.backup_audit_logs(INT) TO auditor, app_owner, security_admin;
+
+
+
+
+-- Система временных привелегий
+
+INSERT INTO ref.temp_privilege_rules (role_name, operation_name, max_duration_min, description) VALUES
+('app_writer', 'DELETE_CITIZEN',           15, 'Временное право на удаление записи гражданина в своём сегменте'),
+('app_writer', 'DELETE_IDENTITY_DOCUMENT', 15, 'Временное право на удаление документа, удостоверяющего личность'),
+('app_writer', 'DELETE_BIOMETRICS',        10, 'Временное право на удаление биометрического шаблона'),
+('dml_admin',  'DELETE_CITIZEN',           60, 'Административное временное удаление записи гражданина'),
+('dml_admin',  'DELETE_IDENTITY_DOCUMENT', 60, 'Административное временное удаление документа'),
+('dml_admin',  'DELETE_BIOMETRICS',        30, 'Административное временное удаление биометрии'),
+('dml_admin',  'PURGE_IMPORT_BUFFER',      30, 'Временное право на очистку буфера загрузки stg.import_buffer')
+ON CONFLICT (role_name, operation_name) DO NOTHING;
+
+
+
+CREATE INDEX IF NOT EXISTS idx_temp_access_log_lookup
+    ON audit.temp_access_log (caller_role, operation, granted, expires_at DESC);
+
+-- SECURITY DEFINER-функция запроса временной привилегии
+CREATE OR REPLACE FUNCTION app.request_temp_privilege(
+    operation_name TEXT,
+    duration_min INT
+)
+RETURNS TIMESTAMP WITH TIME ZONE
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = app, ref, audit, public
+AS $$
+DECLARE
+    v_op           TEXT := upper(trim(COALESCE(operation_name, '')));
+    v_dur          INT  := duration_min;
+    v_caller       VARCHAR(100) := session_user;
+    v_actor_id     TEXT := COALESCE(NULLIF(current_setting('app.actor_id', true), ''), session_user);
+    v_segment_id   INT  := app.get_active_segment_id();
+    v_max_duration INT;
+    v_expires_at   TIMESTAMP WITH TIME ZONE;
+    v_is_super     BOOLEAN := false;
+BEGIN
+    -- Валидация входных параметров
+    IF v_op = '' THEN
+        RAISE EXCEPTION 'Наименование операции operation_name не может быть пустым';
+    END IF;
+
+    IF v_dur IS NULL OR v_dur <= 0 THEN
+        RAISE EXCEPTION 'Длительность привилегии duration_min должна быть положительным целым числом';
+    END IF;
+
+    SELECT rolsuper INTO v_is_super FROM pg_roles WHERE rolname = v_caller;
+
+    -- Проверка, разрешена ли операция для вызывающей роли
+    SELECT r.max_duration_min
+    INTO v_max_duration
+    FROM ref.temp_privilege_rules r
+    WHERE r.operation_name = v_op
+      AND (
+          r.role_name = v_caller
+          OR (NOT v_is_super AND pg_has_role(v_caller, r.role_name, 'MEMBER'))
+      )
+    ORDER BY r.max_duration_min DESC
+    LIMIT 1;
+
+    IF v_max_duration IS NULL THEN
+        RAISE EXCEPTION 'Операция "%" не разрешена для роли %', v_op, v_caller;
+    END IF;
+
+    IF v_dur > v_max_duration THEN
+        RAISE EXCEPTION 'Запрошенный срок (% мин.) превышает максимально допустимый (% мин.) для операции "%"',
+            v_dur, v_max_duration, v_op;
+    END IF;
+
+    -- Расчёт временной метки истечения привилегии
+    v_expires_at := now() + make_interval(mins => v_dur);
+
+    -- Запись успешного запроса в audit.temp_access_log
+    INSERT INTO audit.temp_access_log (
+        request_time, caller_role, actor_id, segment_id,
+        operation, duration_min, expires_at, granted
+    ) VALUES (
+        now(), v_caller, v_actor_id, v_segment_id,
+        v_op, v_dur, v_expires_at, true
+    );
+
+    -- Установка сессионных GUC-параметров (is_local = false, действуют до истечения TTL)
+    PERFORM set_config('app.temp_privilege_until', v_expires_at::TEXT, false);
+    PERFORM set_config('app.temp_privilege_op', v_op, false);
+
+    -- Дублирование факта вызова в общий журнал audit.function_calls
+    INSERT INTO audit.function_calls (function_name, caller_role, input_params, success)
+    VALUES (
+        'app.request_temp_privilege',
+        v_caller,
+        jsonb_build_object(
+            'operation_name', v_op,
+            'duration_min', v_dur,
+            'expires_at', v_expires_at,
+            'actor_id', v_actor_id,
+            'segment_id', v_segment_id
+        ),
+        true
+    );
+
+    RETURN v_expires_at;
+
+EXCEPTION WHEN OTHERS THEN
+    -- Сброс активных GUC при отказе
+    PERFORM set_config('app.temp_privilege_until', '', false);
+    PERFORM set_config('app.temp_privilege_op', '', false);
+
+    -- Фиксация отклонённого запроса в журналах аудита
+    INSERT INTO audit.temp_access_log (
+        request_time, caller_role, actor_id, segment_id,
+        operation, duration_min, expires_at, granted, denial_reason
+    ) VALUES (
+        now(), v_caller, v_actor_id, v_segment_id,
+        COALESCE(NULLIF(v_op, ''), '<EMPTY>'), v_dur, NULL, false, SQLERRM
+    );
+
+    INSERT INTO audit.function_calls (function_name, caller_role, input_params, success, error_message)
+    VALUES (
+        'app.request_temp_privilege',
+        v_caller,
+        jsonb_build_object('operation_name', operation_name, 'duration_min', duration_min),
+        false,
+        SQLERRM
+    );
+
+    RAISE WARNING 'Отказ в выдаче временной привилегии: %', SQLERRM;
+    RETURN NULL;
+END;
+$$;
+
+-- SECURITY DEFINER-функция проверки активности временной привилегии
+CREATE OR REPLACE FUNCTION app.check_temp_privilege(p_operation_name TEXT)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = app, ref, audit, public
+AS $$
+DECLARE
+    v_until_str TEXT;
+    v_op_str    TEXT;
+    v_until_ts  TIMESTAMP WITH TIME ZONE;
+    v_is_valid  BOOLEAN := false;
+BEGIN
+    v_until_str := NULLIF(current_setting('app.temp_privilege_until', true), '');
+    v_op_str    := NULLIF(current_setting('app.temp_privilege_op', true), '');
+
+    IF v_until_str IS NULL OR v_op_str IS NULL THEN
+        RETURN false;
+    END IF;
+
+    IF v_op_str <> upper(trim(p_operation_name)) THEN
+        RETURN false;
+    END IF;
+
+    BEGIN
+        v_until_ts := v_until_str::TIMESTAMP WITH TIME ZONE;
+    EXCEPTION WHEN OTHERS THEN
+        RETURN false;
+    END;
+
+    -- Автоматическая блокировка и очистка GUC после истечения срока
+    IF v_until_ts <= now() THEN
+        PERFORM set_config('app.temp_privilege_until', '', false);
+        PERFORM set_config('app.temp_privilege_op', '', false);
+        RETURN false;
+    END IF;
+
+    -- Защита от подмены GUC: сверка с неизменяемым журналом audit.temp_access_log
+    SELECT EXISTS (
+        SELECT 1
+        FROM audit.temp_access_log tal
+        WHERE tal.caller_role = session_user
+          AND tal.operation = upper(trim(p_operation_name))
+          AND tal.granted = true
+          AND tal.expires_at = v_until_ts
+          AND tal.expires_at > now()
+    ) INTO v_is_valid;
+
+    RETURN v_is_valid;
+END;
+$$;
+
+-- Триггерная функция принудительной проверки временной привилегии перед DELETE
+CREATE OR REPLACE FUNCTION app.fn_enforce_jit_delete()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = app, ref, audit, public
+AS $$
+DECLARE
+    v_op_name TEXT := TG_ARGV[0];
+BEGIN
+    IF current_user = 'app_owner' THEN
+        RETURN OLD;
+    END IF;
+
+    -- Проверка прямой привилегии или каскадного удаления при активной DELETE_CITIZEN
+    IF NOT (
+        app.check_temp_privilege(v_op_name)
+        OR (
+            v_op_name IN ('DELETE_IDENTITY_DOCUMENT', 'DELETE_BIOMETRICS')
+            AND app.check_temp_privilege('DELETE_CITIZEN')
+        )
+    ) THEN
+        RAISE EXCEPTION
+            'Операция "%" заблокирована: отсутствует или истекла временная привилегия (Just-In-Time Access).
+             Запросите доступ через app.request_temp_privilege(''%'', N).',
+            v_op_name, v_op_name
+            USING ERRCODE = '42501';
+    END IF;
+
+    RETURN OLD;
+END;
+$$;
+
+-- Назначение BEFORE DELETE триггеров на критичные таблицы
+CREATE TRIGGER trg_jit_delete_citizens
+    BEFORE DELETE ON app.citizens
+    FOR EACH ROW EXECUTE FUNCTION app.fn_enforce_jit_delete('DELETE_CITIZEN');
+
+CREATE TRIGGER trg_jit_delete_identity_documents
+    BEFORE DELETE ON app.identity_documents
+    FOR EACH ROW EXECUTE FUNCTION app.fn_enforce_jit_delete('DELETE_IDENTITY_DOCUMENT');
+
+CREATE TRIGGER trg_jit_delete_biometrics
+    BEFORE DELETE ON app.biometrics
+    FOR EACH ROW EXECUTE FUNCTION app.fn_enforce_jit_delete('DELETE_BIOMETRICS');
+
+-- Настройка привилегий на новые объекты JIT-доступа
+GRANT SELECT ON ref.temp_privilege_rules TO app_reader, app_writer, dml_admin, auditor, app_owner;
+
+GRANT SELECT ON audit.temp_access_log TO auditor, app_owner;
+GRANT USAGE, SELECT ON SEQUENCE audit.temp_access_log_id_seq TO auditor, app_owner;
+REVOKE INSERT, UPDATE, DELETE ON audit.temp_access_log
+    FROM PUBLIC, app_reader, app_writer, dml_admin, auditor;
+
+REVOKE ALL ON FUNCTION app.request_temp_privilege(TEXT, INT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION app.check_temp_privilege(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION app.fn_enforce_jit_delete() FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION app.request_temp_privilege(TEXT, INT) TO app_writer, dml_admin, app_owner;
+GRANT EXECUTE ON FUNCTION app.check_temp_privilege(TEXT) TO app_writer, dml_admin, app_owner, auditor;
+GRANT EXECUTE ON FUNCTION app.fn_enforce_jit_delete() TO app_writer, dml_admin, app_owner;
